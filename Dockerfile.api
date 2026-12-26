@@ -1,0 +1,46 @@
+# Multi-stage production Dockerfile for @skillhill/api
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+
+# Copy root workspace configurations
+COPY package.json package-lock.json turbo.json ./
+COPY packages ./packages
+COPY apps/api ./apps/api
+
+# Install dependencies and build TypeScript packages
+RUN npm ci --workspace=@skillhill/contracts --workspace=@skillhill/config --workspace=@skillhill/api
+RUN npm run build --workspace=@skillhill/contracts
+RUN npm run build --workspace=@skillhill/config
+RUN npm run build --workspace=@skillhill/api
+
+# Production Runner stage
+FROM node:20-alpine AS runner
+
+WORKDIR /app
+ENV NODE_ENV=production
+
+# Install curl for container health checks
+RUN apk add --no-cache curl
+
+# Copy runtime node_modules and built dist
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/contracts/dist ./packages/contracts/dist
+COPY --from=builder /app/packages/contracts/package.json ./packages/contracts/package.json
+COPY --from=builder /app/packages/config/dist ./packages/config/dist
+COPY --from=builder /app/packages/config/package.json ./packages/config/package.json
+COPY --from=builder /app/apps/api/dist ./apps/api/dist
+COPY --from=builder /app/apps/api/package.json ./apps/api/package.json
+
+WORKDIR /app/apps/api
+
+# Run as unprivileged node user
+USER node
+
+EXPOSE 5000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -f http://localhost:5000/health/ready || exit 1
+
+CMD ["node", "dist/server.js"]

@@ -1,0 +1,55 @@
+# Multi-runtime isolated judge-worker Dockerfile
+FROM node:20-bookworm-slim AS builder
+
+WORKDIR /app
+
+COPY package.json package-lock.json turbo.json ./
+COPY packages ./packages
+COPY apps/judge-worker ./apps/judge-worker
+
+RUN npm ci --workspace=@skillhill/contracts --workspace=@skillhill/config --workspace=@skillhill/judge-worker
+RUN npm run build --workspace=@skillhill/contracts
+RUN npm run build --workspace=@skillhill/config
+RUN npm run build --workspace=@skillhill/judge-worker
+
+# Production Isolated Runner stage with multi-runtime toolchains
+FROM node:20-bookworm-slim AS runner
+
+WORKDIR /app
+ENV NODE_ENV=production
+
+# Install required multi-language compilers and runtimes:
+# 1. python3 & python3-minimal
+# 2. default-jdk-headless (javac & java)
+# 3. g++ & build-essential (C++ toolchain)
+# 4. bubblewrap (unprivileged kernel namespace isolation)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    default-jdk-headless \
+    g++ \
+    make \
+    curl \
+    bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
+
+# Alias python to python3 if missing
+RUN ln -sf /usr/bin/python3 /usr/bin/python
+
+# Create dedicated sandbox temporary directory
+RUN mkdir -p /tmp/skillhill-sandboxes && chown -R node:node /tmp/skillhill-sandboxes
+
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/contracts/dist ./packages/contracts/dist
+COPY --from=builder /app/packages/contracts/package.json ./packages/contracts/package.json
+COPY --from=builder /app/packages/config/dist ./packages/config/dist
+COPY --from=builder /app/packages/config/package.json ./packages/config/package.json
+COPY --from=builder /app/apps/judge-worker/dist ./apps/judge-worker/dist
+COPY --from=builder /app/apps/judge-worker/package.json ./apps/judge-worker/package.json
+
+WORKDIR /app/apps/judge-worker
+
+# Run as unprivileged node user
+USER node
+
+CMD ["node", "dist/worker.js"]

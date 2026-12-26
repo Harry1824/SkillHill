@@ -1,0 +1,137 @@
+# ==============================================================================
+# SkillHill Rebuild — Reproducible Multi-Container Staging/Production Deployment
+# ==============================================================================
+version: "3.8"
+
+networks:
+  skillhill-internal:
+    driver: bridge
+
+volumes:
+  mongo-data:
+    driver: local
+  redis-data:
+    driver: local
+
+services:
+  # 1. MongoDB with Single-Node Replica Set (Enables ACID Transactions for Wallets & Rating)
+  mongo:
+    image: mongo:7.0
+    container_name: skillhill-mongo
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --eval 'rs.status().ok || rs.initiate({_id: \"rs0\", members: [{_id: 0, host: \"mongo:27017\"}]}).ok' --quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    volumes:
+      - mongo-data:/data/db
+    networks:
+      - skillhill-internal
+    # Notice: ports are NOT exposed publicly; only internal network access
+
+  # 2. Redis with Persistence (Queueing, Distributed Rate Limiter & Negative Session Cache)
+  redis:
+    image: redis:7-alpine
+    container_name: skillhill-redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    volumes:
+      - redis-data:/data
+    networks:
+      - skillhill-internal
+    # Notice: ports are NOT exposed publicly; internal access only
+
+  # 3. Express Modular Monolith API
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: skillhill-api
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      MONGODB_URI: mongodb://mongo:27017/skillhill?replicaSet=rs0
+      REDIS_URL: redis://redis:6379
+      API_BASE_URL: http://localhost:5000
+      CORS_ORIGINS: http://localhost:3000
+      USER_COOKIE_NAME: sh_user_session
+      USER_REFRESH_COOKIE_NAME: sh_user_refresh
+      ADMIN_COOKIE_NAME: sh_admin_session
+      ADMIN_REFRESH_COOKIE_NAME: sh_admin_refresh
+      PAYMENT_ENABLED: "false"
+    env_file:
+      - .env.production
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - skillhill-internal
+
+  # 4. Isolated Judge-Worker Sandbox Daemon
+  judge-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: skillhill-judge-worker
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp/skillhill-sandboxes:size=256M,mode=1777
+      - /tmp:size=64M,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1024m
+    cpus: 2.0
+    environment:
+      NODE_ENV: production
+      MONGODB_URI: mongodb://mongo:27017/skillhill?replicaSet=rs0
+      REDIS_URL: redis://redis:6379
+      JUDGE_CONCURRENCY: 2
+      JUDGE_DEFAULT_TIMEOUT_MS: 2000
+      JUDGE_MAX_MEMORY_MB: 256
+      JUDGE_CPU_QUOTA: 1.0
+      JUDGE_ISOLATION_REQUIRED: "true"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - skillhill-internal
+
+  # 5. Next.js Web Frontend
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    container_name: skillhill-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: http://localhost:5000
+      API_BASE_URL: http://api:5000
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - skillhill-internal
